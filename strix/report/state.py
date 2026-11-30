@@ -228,6 +228,11 @@ class ReportState:
         self.posthog_scan_ended_sent: bool = False
         self.scarf_scan_ended_sent: bool = False
         self.scan_ended_exit_reason: str | None = None
+        # finish_scan refusal bookkeeping: the last gap set it refused on and
+        # how many consecutive refusals that set produced. A changed gap set
+        # starts the count over so recording coverage is never punished.
+        self.finish_gap_signature: tuple[str, ...] | None = None
+        self.finish_refusal_count: int = 0
 
     def get_run_dir(self) -> Path:
         if self._run_dir is None:
