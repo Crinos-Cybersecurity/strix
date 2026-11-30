@@ -60,6 +60,11 @@ def _do_finish(
         coverage_summary = _coverage_summary(agent_graph)
         gaps = coverage_summary.get("coverage_gaps") or []
         if gaps:
+            # Only assigned risk classes with no ledger entry reach here: silent
+            # agents are a non-blocking warning on purpose, because an agent that
+            # already completed cannot record coverage retroactively and refusing
+            # would loop the root in finish_scan forever.
+            #
             # Refuse before persisting anything. The report would otherwise
             # publish these classes as unexamined while the scan still looks
             # finished; the root agent is the last point that can dispatch
@@ -107,13 +112,16 @@ def _do_finish(
 def _coverage_summary(agent_graph: dict[str, Any]) -> dict[str, Any]:
     """Coverage counts, unresolved surfaces, and gaps the runtime can see.
 
-    The gap list is derived from the agent graph and the ledger together, so
-    it catches the failures neither source can show alone: a risk class an
-    agent was equipped for and never accounted for, and an agent that ran
-    without recording any coverage at all. Surfacing them here — in the
-    response to the call that ends the scan — is the last point at which the
-    root agent can still dispatch work or record the surface as unresolved
-    instead of letting the report imply it was clean.
+    The blocking gap list is derived from the agent graph and the ledger
+    together, so it catches the failure neither source can show alone: a risk
+    class an agent was equipped for and never accounted for. An agent that
+    ran without recording any coverage at all is reported separately, as a
+    non-blocking ``coverage_warnings`` entry — the report publishes it and
+    marks the scan incomplete, but it never refuses ``finish_scan``.
+    Surfacing both here — in the response to the call that ends the scan — is
+    the last point at which the root agent can still dispatch work or record
+    the surface as unresolved instead of letting the report imply it was
+    clean.
     """
     from strix.report.coverage import (
         agents_from_graph,
@@ -242,14 +250,18 @@ async def finish_scan(
        surface has no entry at all, dispatch an agent to cover it or
        record it as ``needs_follow_up`` before finishing.
 
-       **This tool refuses to finish while an assigned risk class has no
-       coverage entry, or while any agent that ran recorded nothing at
-       all.** The refusal names the gaps; record the affected surfaces
-       with ``record_coverage(risk_class=...)`` (a ``not_applicable`` or
-       ``needs_follow_up`` row is acceptable when the surface does not
-       apply or could not be assessed) or reopen the silent agent if it
-       can still run, then call again. The response from a successful
-       call reports coverage counts and any unresolved rows.
+       **This tool refuses to finish only while an assigned risk class has
+       no coverage entry.** The refusal names the gaps; record the affected
+       surfaces with ``record_coverage(risk_class=...)`` — a
+       ``not_applicable`` or ``needs_follow_up`` row is an accepted
+       attestation when the surface does not apply or could not be assessed
+       — then call again. An agent that ran without recording **any**
+       coverage is a **non-blocking warning**: the call still succeeds, and
+       the report publishes the gap and marks the scan ``complete: false``
+       (such an agent has already completed and cannot record coverage
+       retroactively, so blocking on it would only loop here). The response
+       from a successful call reports coverage counts, any unresolved rows,
+       and those warnings.
 
     **Calling this multiple times overwrites the previous report.**
     Make the single call comprehensive.
