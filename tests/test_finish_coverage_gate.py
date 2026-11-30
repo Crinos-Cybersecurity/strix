@@ -11,7 +11,7 @@ from agents.tool_context import ToolContext
 from strix.core.agents import AgentCoordinator
 from strix.tools.agents_graph.tools import agent_finish
 from strix.tools.coverage.tools import _record_impl, hydrate_coverage_from_disk
-from strix.tools.finish.tool import _coverage_summary, _do_finish
+from strix.tools.finish.tool import FINISH_REFUSAL_LIMIT, _coverage_summary, _do_finish
 
 
 if TYPE_CHECKING:
@@ -205,6 +205,87 @@ def test_finish_persists_when_every_agent_recorded_something(monkeypatch) -> Non
     assert result["scan_completed"] is True
     assert "coverage_gaps" not in result
     assert state.final is not None
+
+
+# --- refusal cap -----------------------------------------------------------------
+
+
+def test_refusals_below_the_cap_keep_refusing(monkeypatch) -> None:
+    state = _FakeReportState()
+    monkeypatch.setattr("strix.report.state.get_global_report_state", lambda: state)
+    _record("sql_injection", "SQL injection")
+
+    for expected in range(1, FINISH_REFUSAL_LIMIT):
+        result = _finish()
+
+        assert result["success"] is False
+        assert result["scan_completed"] is False
+        assert result["refusal_count"] == expected
+        assert result["refusal_limit"] == FINISH_REFUSAL_LIMIT
+        assert any("xss" in gap for gap in result["coverage_gaps"])
+        assert state.final is None
+
+
+def test_capped_refusals_finish_with_the_gap_published_as_caveat(monkeypatch) -> None:
+    state = _FakeReportState()
+    monkeypatch.setattr("strix.report.state.get_global_report_state", lambda: state)
+    _record("sql_injection", "SQL injection")
+    for _ in range(FINISH_REFUSAL_LIMIT - 1):
+        assert _finish()["success"] is False
+
+    result = _finish()
+
+    # The scan ends (no loop) but never claims complete coverage: the gap is
+    # still in the response and the report marks the scan incomplete.
+    assert result["success"] is True
+    assert result["scan_completed"] is True
+    assert result["complete"] is False
+    assert result["refusal_cap_reached"] is True
+    assert any("xss" in gap for gap in result["coverage_gaps"])
+    assert "incomplete" in result["message"]
+    assert state.final is not None
+
+
+def test_recording_coverage_resets_the_refusal_tally(monkeypatch) -> None:
+    state = _FakeReportState()
+    monkeypatch.setattr("strix.report.state.get_global_report_state", lambda: state)
+    _record("sql_injection", "SQL injection")
+    _finish()
+    _finish()
+    assert state.finish_refusal_count == 2
+
+    _record("xss", "cross-site scripting")
+    result = _finish()
+
+    assert result["success"] is True
+    assert "coverage_gaps" not in result
+    assert state.finish_refusal_count == 0
+    assert state.finish_gap_signature is None
+
+
+_THREE_CLASS_GRAPH = {
+    "statuses": {"agent-1": "completed"},
+    "names": {"agent-1": "web-tester"},
+    "metadata": {"agent-1": {"skills": ["sql_injection", "xss", "csrf"]}},
+}
+
+
+def test_a_changed_gap_set_restarts_the_count(monkeypatch) -> None:
+    state = _FakeReportState()
+    monkeypatch.setattr("strix.report.state.get_global_report_state", lambda: state)
+    _record("sql_injection", "SQL injection")
+    for _ in range(FINISH_REFUSAL_LIMIT - 1):
+        assert _finish(_THREE_CLASS_GRAPH)["success"] is False
+    assert state.finish_refusal_count == FINISH_REFUSAL_LIMIT - 1
+
+    # Progress: one of the two gaps is now recorded, so the gap set moved and
+    # the earlier refusals must not carry over.
+    _record("csrf", "cross-site request forgery")
+    result = _finish(_THREE_CLASS_GRAPH)
+
+    assert result["success"] is False
+    assert result["refusal_count"] == 1
+    assert state.final is None
 
 
 # --- agent_finish gate -----------------------------------------------------------

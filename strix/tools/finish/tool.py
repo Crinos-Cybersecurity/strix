@@ -14,6 +14,42 @@ from strix.core.agents import coordinator_from_context
 
 logger = logging.getLogger(__name__)
 
+#: How many consecutive refusals on the *same unchanged* gap set ``finish_scan``
+#: may return before it finishes anyway with the gaps published as caveats.
+#: A gate that can answer "no" forever is a loop with extra steps: scan
+#: ``8fe1a1ec`` had the root call ``finish_scan`` ~10 times in ~3 minutes,
+#: re-saving the same report each time, and had to be killed to stop the burn.
+FINISH_REFUSAL_LIMIT = 3
+
+
+def _gap_signature(gaps: list[str]) -> tuple[str, ...]:
+    """Stable identity of a gap set, used to detect real progress."""
+    return tuple(sorted(str(gap) for gap in gaps))
+
+
+def _count_refusal(report_state: Any, signature: tuple[str, ...]) -> int:
+    """Count a refusal, restarting the tally when the gap set changed.
+
+    Only an unchanged gap set accumulates: if the root recorded coverage and
+    the gaps moved, the previous refusals must not count against it (that
+    would punish progress). The counter lives on the run's report state, so
+    it dies with the run and never leaks across scans.
+    """
+    previous = getattr(report_state, "finish_gap_signature", None)
+    count = int(getattr(report_state, "finish_refusal_count", 0))
+    if previous != signature:
+        count = 0
+    count += 1
+    report_state.finish_gap_signature = signature
+    report_state.finish_refusal_count = count
+    return count
+
+
+def _reset_refusals(report_state: Any) -> None:
+    """Clear the refusal tally after a scan ends without blocking gaps."""
+    report_state.finish_gap_signature = None
+    report_state.finish_refusal_count = 0
+
 
 def _do_finish(
     *,
@@ -59,26 +95,46 @@ def _do_finish(
             }
         coverage_summary = _coverage_summary(agent_graph)
         gaps = coverage_summary.get("coverage_gaps") or []
+        refusal_cap_reached = False
         if gaps:
             # Refuse before persisting anything. The report would otherwise
             # publish these classes as unexamined while the scan still looks
             # finished; the root agent is the last point that can dispatch
             # work or record the class as explicitly unresolved.
-            return {
-                "success": False,
-                "scan_completed": False,
-                "error": (
-                    f"Refusing to finish: {len(gaps)} coverage gap(s) the runtime can "
-                    "see. An assigned risk class has no coverage entry. Record the "
-                    "surfaces with record_coverage(risk_class=...) — a not_applicable "
-                    "or needs_follow_up row is acceptable — or reopen the agent if it "
-                    "can still run, then call finish_scan again."
-                ),
-                "coverage_gaps": gaps,
-                "coverage_gap_warning": coverage_summary.get("coverage_gap_warning", ""),
-                "coverage_recorded": coverage_summary.get("coverage_recorded", 0),
-                "coverage_outcomes": coverage_summary.get("coverage_outcomes", {}),
-            }
+            refusal_count = _count_refusal(report_state, _gap_signature(gaps))
+            if refusal_count < FINISH_REFUSAL_LIMIT:
+                return {
+                    "success": False,
+                    "scan_completed": False,
+                    "error": (
+                        f"Refusing to finish ({refusal_count}/{FINISH_REFUSAL_LIMIT}): "
+                        f"{len(gaps)} coverage gap(s) the runtime can see. An assigned "
+                        "risk class has no coverage entry. Record the surfaces with "
+                        "record_coverage(risk_class=...) — a not_applicable or "
+                        "needs_follow_up row is acceptable — or reopen the agent if it "
+                        "can still run, then call finish_scan again. After "
+                        f"{FINISH_REFUSAL_LIMIT} refusals on the same gaps the scan "
+                        "will finish with them published as caveats (marked "
+                        "incomplete), so do not loop."
+                    ),
+                    "coverage_gaps": gaps,
+                    "coverage_gap_warning": coverage_summary.get("coverage_gap_warning", ""),
+                    "coverage_recorded": coverage_summary.get("coverage_recorded", 0),
+                    "coverage_outcomes": coverage_summary.get("coverage_outcomes", {}),
+                    "refusal_count": refusal_count,
+                    "refusal_limit": FINISH_REFUSAL_LIMIT,
+                }
+            # Cap reached without the gaps moving: finish rather than loop.
+            # The gaps are still published (coverage.json's completeness marks
+            # the scan incomplete), so this never reads as a clean scan.
+            refusal_cap_reached = True
+            logger.warning(
+                "finish_scan: refusal cap reached (%d) with %d coverage gap(s); "
+                "finishing with the gaps published as caveats",
+                refusal_count,
+                len(gaps),
+            )
+        _reset_refusals(report_state)
         report_state.update_scan_final_fields(
             executive_summary=executive_summary.strip(),
             methodology=methodology.strip(),
@@ -101,6 +157,16 @@ def _do_finish(
             "vulnerabilities_found": vuln_count,
         }
         result.update(coverage_summary)
+        if refusal_cap_reached:
+            # Success here means "the scan ended", not "coverage is complete":
+            # say both things so neither the root nor a reader reads the gap
+            # list as a finished, clean scope.
+            result["complete"] = False
+            result["refusal_cap_reached"] = True
+            result["message"] = (
+                "Scan finished with coverage gaps published as caveats; the "
+                "report is marked incomplete."
+            )
         return result
 
 
@@ -250,6 +316,12 @@ async def finish_scan(
        apply or could not be assessed) or reopen the silent agent if it
        can still run, then call again. The response from a successful
        call reports coverage counts and any unresolved rows.
+
+       **Refusal cap.** Refusals are capped at ``FINISH_REFUSAL_LIMIT`` (3)
+       for the same unchanged gap set. Recording coverage that changes the
+       gaps restarts the count; after the cap the scan finishes with the
+       gaps published as caveats and marked incomplete — never as a clean
+       scan — so retrying the same call cannot loop.
 
     **Calling this multiple times overwrites the previous report.**
     Make the single call comprehensive.
